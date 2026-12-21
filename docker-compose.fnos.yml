@@ -1,0 +1,20 @@
+services:
+  flynav:
+    image: flynav:latest
+    container_name: flynav
+    restart: unless-stopped
+    ports:
+      - "19998:3000"
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "3000"
+      DATA_DIR: /data
+      HOST_ROOT_PATH: /host/root
+      ALLOW_PRIVATE_NETWORK_FETCH: "true"
+    volumes:
+      # 不指定 JWT_SECRET，首次启动自动生成密钥并持久化到数据目录。
+      - ./data:/data
+      - /vol1:/host/root:ro
+      - /sys/class/thermal:/host/thermal:ro
+      # 只读挂载不会限制 Docker API 的写操作，按需保留容器统计。
+      - /var/run/docker.sock:/var/run/docker.sock:ro

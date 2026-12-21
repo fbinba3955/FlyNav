@@ -1,0 +1,32 @@
+services:
+  flynav:
+    build: .
+    image: flynav:latest
+    container_name: flynav
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=3000
+      - DATA_DIR=/data
+      # 首次启动时自动生成随机密钥并保存到 /data/.jwt-secret。
+      # 允许对 HomeLab 内网服务执行健康探活和图标元信息抓取
+      - ALLOW_PRIVATE_NETWORK_FETCH=true
+      # 若挂载了宿主机根目录或 NAS 存储盘，设置下方路径即可读取真实宿主机磁盘容量
+      # - HOST_ROOT_PATH=/host/root
+    volumes:
+      # 核心持久化目录：SQLite 数据库 (WAL)、本地缓存图标、持久化密钥
+      - ./data:/data
+      # ====== 以下均为可选只读挂载，按需取消注释即可在首屏 Bento 仪表盘展示对应宿主机指标 ======
+      # 1. 读取宿主机磁盘 / NAS 存储池容量（如飞牛 NAS 可改为 /vol1:/host/root:ro）
+      # - /:/host/root:ro
+      # 2. 读取宿主机 CPU 温度传感器（仅 Linux 宿主机有效）
+      # - /sys/class/thermal:/host/thermal:ro
+      # 3. 读取宿主机 Docker 运行中容器数量（只读挂载）
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/v1/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

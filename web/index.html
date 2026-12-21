@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN" class="dark" data-theme="obsidian">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlyNav · Bento 导航仪表盘</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%2334D399'/%3E%3Cstop offset='1' stop-color='%23818CF8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%230B0D12'/%3E%3Cpath d='M16 5l10 8-10 14L6 13l10-8z' fill='url(%23g)' fill-opacity='.25' stroke='url(%23g)' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <script>
+      (function () {
+        var valid = {
+          obsidian: 1,
+          porcelain: 1,
+          linen: 1,
+          blackgold: 1,
+          pixel: 1,
+          sapphire: 1,
+          emerald: 1
+        };
+        var theme = 'obsidian';
+        try {
+          var raw = localStorage.getItem('flynav_appearance_v1');
+          if (raw) {
+            var cfg = JSON.parse(raw);
+            if (cfg && typeof cfg.theme === 'string' && valid[cfg.theme]) {
+              theme = cfg.theme;
+            }
+            if (cfg && typeof cfg.cardOpacity === 'number' && isFinite(cfg.cardOpacity)) {
+              var alpha = Math.max(45, Math.min(100, cfg.cardOpacity)) / 100;
+              document.documentElement.style.setProperty('--flynav-card-alpha', String(alpha));
+            }
+            if (cfg && typeof cfg.backgroundBlur === 'number' && isFinite(cfg.backgroundBlur)) {
+              var blur = Math.max(0, Math.min(24, cfg.backgroundBlur));
+              document.documentElement.style.setProperty('--flynav-bg-blur', blur + 'px');
+            }
+            if (cfg && typeof cfg.backgroundDim === 'number' && isFinite(cfg.backgroundDim)) {
+              var dim = Math.max(0, Math.min(80, cfg.backgroundDim)) / 100;
+              document.documentElement.style.setProperty('--flynav-bg-dim', String(dim));
+            }
+          }
+        } catch (e) {}
+        var el = document.documentElement;
+        el.dataset.theme = theme;
+        var isLight = theme === 'porcelain' || theme === 'linen';
+        el.classList.toggle('light', isLight);
+        el.classList.toggle('dark', !isLight);
+      })();
+    </script>
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
