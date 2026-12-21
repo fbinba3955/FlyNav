@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowRight,
   Box,
   Check,
   CheckCircle2,
@@ -8,10 +9,12 @@ import {
   Clock,
   Copy,
   Cpu,
+  Globe,
   HardDrive,
   History,
   KeyRound,
   Layers,
+  LayoutDashboard,
   LayoutGrid,
   Loader2,
   Lock,
@@ -45,20 +48,24 @@ import { api } from '../../lib/api';
 import { cn, formatUptime } from '../../lib/utils';
 import { AppearancePopover } from '../AppearancePopover';
 import { useToast } from '../Toast';
+import { DockerManager } from './DockerManager';
 import { ServerModal } from './ServerModal';
 import { XTermPanel, type XTermCommandTrigger } from './XTermPanel';
+
+export type ServerWorkspaceInitialTab = 'overview' | 'docker' | 'terminal';
 
 export interface ServerWorkspaceProps {
   auth: AuthStatusDTO;
   servers: ServerNodeDTO[];
   initialServerId: string | null;
+  initialTab?: ServerWorkspaceInitialTab;
   onRefreshServers: () => Promise<void>;
   onNavigateHome: () => void;
   onNavigateAdmin: () => void;
   onLogout: () => Promise<void>;
 }
 
-type WorkspaceTab = 'terminal' | 'results' | 'audit';
+type WorkspaceTab = 'overview' | 'docker' | 'terminal' | 'batch' | 'audit';
 
 interface ExecutionBatchState {
   command: string;
@@ -117,6 +124,13 @@ function formatShortTime(iso: string | null | undefined): string {
   )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+function shellQuoteContainerName(name: string): string {
+  if (/^[a-zA-Z0-9_.-]+$/.test(name)) {
+    return name;
+  }
+  return `'${name.replace(/'/g, "'\\''")}'`;
+}
+
 function getAuditActionMeta(action: SshAuditLogDTO['action']): {
   label: string;
   className: string;
@@ -147,6 +161,21 @@ function getAuditActionMeta(action: SshAuditLogDTO['action']): {
         label: '关闭终端',
         className: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
       };
+    case 'docker_start':
+      return {
+        label: '启动容器',
+        className: 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300',
+      };
+    case 'docker_stop':
+      return {
+        label: '停止容器',
+        className: 'border-rose-400/25 bg-rose-500/10 text-rose-300',
+      };
+    case 'docker_restart':
+      return {
+        label: '重启容器',
+        className: 'border-indigo-400/25 bg-indigo-500/10 text-indigo-300',
+      };
     default:
       return {
         label: action,
@@ -159,6 +188,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
   auth,
   servers,
   initialServerId,
+  initialTab = 'overview',
   onRefreshServers,
   onNavigateHome,
   onNavigateAdmin,
@@ -166,31 +196,34 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
 }) => {
   const toast = useToast();
 
-  // Selection & Multi-Tab Terminal State
-  const [selectedServerId, setSelectedServerId] = useState<string | null>(() => {
+  const resolveStartServerId = useCallback((): string | null => {
     if (initialServerId && servers.some((s) => s.id === initialServerId)) {
       return initialServerId;
     }
     return servers[0]?.id ?? null;
-  });
+  }, [initialServerId, servers]);
+
+  // Selection & On-Demand Multi-Tab Terminal State (NEVER auto-connects PTY unless initialTab === 'terminal')
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(() =>
+    resolveStartServerId(),
+  );
   const [openTerminalIds, setOpenTerminalIds] = useState<string[]>(() => {
-    const startId =
-      initialServerId && servers.some((s) => s.id === initialServerId)
-        ? initialServerId
-        : servers[0]?.id ?? null;
+    if (initialTab !== 'terminal') return [];
+    const startId = resolveStartServerId();
     return startId ? [startId] : [];
   });
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(() => {
-    if (initialServerId && servers.some((s) => s.id === initialServerId)) {
-      return initialServerId;
-    }
-    return servers[0]?.id ?? null;
+    if (initialTab !== 'terminal') return null;
+    return resolveStartServerId();
   });
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('terminal');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(
+    () => initialTab ?? 'overview',
+  );
   const [sidebarQuery, setSidebarQuery] = useState('');
 
   // Terminal command injection per serverId
   const commandSeqRef = useRef(0);
+  const pendingTimersRef = useRef<number[]>([]);
   const [terminalTriggers, setTerminalTriggers] = useState<
     Record<string, XTermCommandTrigger>
   >({});
@@ -234,27 +267,53 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
   const [auditLogs, setAuditLogs] = useState<SshAuditLogDTO[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
 
-  // Sync initialServerId if parent changes it
+  // Cleanup any delayed PTY command timers on unmount
   useEffect(() => {
-    if (initialServerId && servers.some((s) => s.id === initialServerId)) {
-      setSelectedServerId(initialServerId);
-      setOpenTerminalIds((prev) =>
-        prev.includes(initialServerId) ? prev : [...prev, initialServerId],
-      );
-      setActiveTerminalId(initialServerId);
-      setWorkspaceTab('terminal');
-    }
-  }, [initialServerId, servers]);
+    const timers = pendingTimersRef.current;
+    return () => {
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
 
-  // Keep selectedServerId & openTerminalIds valid when server list changes
+  // Sync initialServerId & initialTab when navigated from dashboard
+  const appliedInitRef = useRef<string>('');
+  useEffect(() => {
+    const key = `${initialServerId ?? ''}::${initialTab ?? 'overview'}`;
+    const hasTarget =
+      initialServerId && servers.some((s) => s.id === initialServerId);
+
+    if (appliedInitRef.current === key) return;
+    // Wait until servers load if an explicit initialServerId was requested
+    if (initialServerId && servers.length === 0) return;
+
+    appliedInitRef.current = key;
+
+    const targetId = hasTarget
+      ? initialServerId
+      : servers[0]?.id ?? null;
+
+    if (hasTarget) {
+      setSelectedServerId(initialServerId);
+    }
+    setWorkspaceTab(initialTab ?? 'overview');
+
+    if (initialTab === 'terminal' && targetId) {
+      setOpenTerminalIds((prev) =>
+        prev.includes(targetId) ? prev : [...prev, targetId],
+      );
+      setActiveTerminalId(targetId);
+    }
+  }, [initialServerId, initialTab, servers]);
+
+  // Keep selectedServerId & openTerminalIds valid when server list changes (NEVER auto-populate openTerminalIds)
   useEffect(() => {
     const validIds = new Set(servers.map((s) => s.id));
+
     setOpenTerminalIds((prev) => {
       const next = prev.filter((id) => validIds.has(id));
-      if (next.length === 0 && servers.length > 0) {
-        return [servers[0].id];
-      }
-      return next;
+      return next.length === prev.length ? prev : next;
     });
 
     setSelectedServerId((prev) => {
@@ -264,7 +323,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
 
     setActiveTerminalId((prev) => {
       if (prev && validIds.has(prev)) return prev;
-      return servers[0]?.id ?? null;
+      return null;
     });
   }, [servers]);
 
@@ -361,6 +420,33 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
     [activeTerminalId, serverMap],
   );
 
+  // Dispatch a command into an open terminal (optionally delayed while PTY connects)
+  const dispatchTerminalCommand = useCallback(
+    (serverId: string, command: string, delayMs = 0) => {
+      const fire = () => {
+        commandSeqRef.current += 1;
+        const seq = commandSeqRef.current;
+        setTerminalTriggers((prev) => ({
+          ...prev,
+          [serverId]: { seq, command },
+        }));
+      };
+
+      if (delayMs > 0) {
+        const timerId = window.setTimeout(() => {
+          pendingTimersRef.current = pendingTimersRef.current.filter(
+            (id) => id !== timerId,
+          );
+          fire();
+        }, delayMs);
+        pendingTimersRef.current.push(timerId);
+      } else {
+        fire();
+      }
+    },
+    [],
+  );
+
   // Handlers
   const openCreateModal = useCallback(() => {
     setEditingServer(null);
@@ -397,18 +483,44 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
     [activeTerminalId],
   );
 
+  // Switching server node NEVER opens a new SSH PTY WebSocket
   const handleSelectServer = useCallback(
     (serverId: string) => {
       setSelectedServerId(serverId);
       if (openTerminalIds.includes(serverId)) {
         setActiveTerminalId(serverId);
-      } else if (openTerminalIds.length === 0) {
-        setOpenTerminalIds([serverId]);
-        setActiveTerminalId(serverId);
       }
     },
     [openTerminalIds],
   );
+
+  // Enter Docker container interactive shell via host Web SSH terminal
+  const handleEnterContainerShell = useCallback(
+    (containerName: string) => {
+      if (!selectedServer) return;
+      const targetId = selectedServer.id;
+      const safeName = shellQuoteContainerName(containerName);
+      const execCmd = `docker exec -it ${safeName} sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'`;
+
+      setOpenTerminalIds((prev) =>
+        prev.includes(targetId) ? prev : [...prev, targetId],
+      );
+      setActiveTerminalId(targetId);
+      setWorkspaceTab('terminal');
+      toast.info(`正在为「${selectedServer.name}」建立终端并进入容器 ${containerName}...`);
+      dispatchTerminalCommand(targetId, execCmd, 1200);
+    },
+    [dispatchTerminalCommand, selectedServer, toast],
+  );
+
+  // Refresh server telemetry quietly after Docker container mutations
+  const handleDockerMutated = useCallback(() => {
+    if (!selectedServer) return;
+    void api
+      .refreshServer(selectedServer.id)
+      .then(() => onRefreshServers())
+      .catch(() => {});
+  }, [onRefreshServers, selectedServer]);
 
   const handleRefreshAll = useCallback(async () => {
     if (refreshingAll) return;
@@ -547,33 +659,42 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
 
   const handleSendSnippetToTerminal = useCallback(
     (snippet: SshSnippetDTO) => {
-      const targetId = activeTerminalId ?? selectedServerId;
+      const targetId =
+        workspaceTab === 'terminal'
+          ? activeTerminalId ?? selectedServerId
+          : selectedServerId ?? activeTerminalId;
       if (!targetId) {
         toast.error('请先选择一台服务器');
         return;
       }
       const targetServer = serverMap.get(targetId);
-      if (!openTerminalIds.includes(targetId)) {
+      const alreadyOpen = openTerminalIds.includes(targetId);
+
+      if (!alreadyOpen) {
         setOpenTerminalIds((prev) => [...prev, targetId]);
         setActiveTerminalId(targetId);
         setWorkspaceTab('terminal');
         toast.info(
-          `已为「${targetServer?.name ?? '节点'}」建立终端会话，连接就绪后再次点击即可注入命令`,
+          `正在连接「${targetServer?.name ?? '节点'}」终端并自动执行命令...`,
         );
+        dispatchTerminalCommand(targetId, snippet.command, 1200);
         return;
       }
 
       setActiveTerminalId(targetId);
       setWorkspaceTab('terminal');
-      commandSeqRef.current += 1;
-      const seq = commandSeqRef.current;
-      setTerminalTriggers((prev) => ({
-        ...prev,
-        [targetId]: { seq, command: snippet.command },
-      }));
+      dispatchTerminalCommand(targetId, snippet.command, 0);
       toast.info(`已发送到终端 · ${targetServer?.name ?? ''}`);
     },
-    [activeTerminalId, openTerminalIds, selectedServerId, serverMap, toast],
+    [
+      activeTerminalId,
+      dispatchTerminalCommand,
+      openTerminalIds,
+      selectedServerId,
+      serverMap,
+      toast,
+      workspaceTab,
+    ],
   );
 
   const handleSilentExecSnippet = useCallback(
@@ -595,7 +716,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
           mode: 'single',
           results: [result],
         });
-        setWorkspaceTab('results');
+        setWorkspaceTab('batch');
         if (result.ok) {
           toast.success(
             `执行完成 · ${selectedServer.name} (${result.durationMs}ms)`,
@@ -654,7 +775,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
         results,
       });
       setBatchModalOpen(false);
-      setWorkspaceTab('results');
+      setWorkspaceTab('batch');
       const okCount = results.filter((r: SshExecResultDTO) => r.ok).length;
       if (okCount === results.length) {
         toast.success(`批量执行完成：${okCount}/${results.length} 台成功`);
@@ -729,11 +850,11 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     FlyNav
                   </span>
                   <span className="rounded-md border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-200">
-                    SSH Ops
+                    Server Ops
                   </span>
                 </div>
                 <p className="hidden text-[11px] text-slate-500 sm:block">
-                  多服务器遥测中控台
+                  多服务器概览 · Docker · Web SSH 中控
                 </p>
               </div>
             </button>
@@ -834,15 +955,14 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
           <section className="animate-flynav-in mx-auto max-w-4xl py-8">
             <div className="bento-card overflow-hidden rounded-3xl p-8 text-center sm:p-10">
               <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-indigo-400/30 bg-gradient-to-br from-indigo-500/20 via-slate-900 to-emerald-500/20 shadow-[0_0_40px_-8px_rgba(99,102,241,0.55)]">
-                <TerminalIcon className="h-8 w-8 text-emerald-300" />
+                <Server className="h-8 w-8 text-emerald-300" />
               </div>
 
               <h1 className="mt-5 text-xl font-semibold tracking-tight text-white sm:text-2xl">
                 接入你的第一台受管服务器
               </h1>
               <p className="mx-auto mt-2.5 max-w-xl text-sm leading-relaxed text-slate-400">
-                集中掌控家庭 NAS、旁路由与海外云主机：定时采集 CPU / 内存 / 磁盘 /
-                Docker 遥测，直接在浏览器开启多标签 Web SSH 终端，或一键多节点批量执行运维指令。
+                集中掌控家庭 NAS、旁路由与海外云主机：全景监控 CPU / 内存 / 磁盘遥测、可视化管理 Docker 容器与日志、按需开启多标签 Web SSH 终端与多节点批量巡检。
               </p>
 
               <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -875,7 +995,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     192.168.x.x : 22 · root / admin
                   </p>
                   <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                    在 fnOS 系统设置中开启 SSH 后接入，实时查看 CPU 温度、存储池占用与 Docker 容器运行数。
+                    在 fnOS 系统设置中开启 SSH 后接入，实时查看 CPU 温度、存储池占用并一键启停 Docker 容器。
                   </p>
                 </div>
 
@@ -892,7 +1012,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     192.168.x.1 : 22 · root
                   </p>
                   <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                    随时在浏览器排查旁路由 DNS / 代理日志，一键执行重启网络或查看路由表。
+                    随时在浏览器排查旁路由 DNS / 代理日志，按需进入 Web SSH 或执行快捷运维脚本。
                   </p>
                 </div>
 
@@ -909,7 +1029,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     推荐使用 SSH 私钥认证
                   </p>
                   <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                    统一管理多台公网云主机，支持跨地域并发执行批量运维指令与完整 SSH 审计记录。
+                    统一管理多台公网云主机，支持跨地域并发执行批量巡检指令、容器日志排查与完整审计记录。
                   </p>
                 </div>
               </div>
@@ -1022,7 +1142,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                           )}
                         </div>
 
-                        {/* IP & RTT */}
+                        {/* IP & Badges */}
                         <div className="mt-1 flex items-center justify-between gap-2 pl-4 font-mono text-[11px] text-slate-400">
                           <span className="truncate">
                             {server.host}
@@ -1036,6 +1156,15 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                               >
                                 <TerminalIcon className="h-2.5 w-2.5" />
                                 PTY
+                              </span>
+                            )}
+                            {m?.dockerTotal != null && (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded bg-cyan-500/12 px-1 py-0.5 text-[9px] text-cyan-300 tabular-nums"
+                                title={`Docker 容器 ${m.dockerRunning ?? 0}/${m.dockerTotal} 运行中`}
+                              >
+                                <Box className="h-2.5 w-2.5" />
+                                {m.dockerRunning ?? 0}/{m.dockerTotal}
                               </span>
                             )}
                             {m && (
@@ -1122,14 +1251,27 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                               ) : (
                                 <Wifi className="h-2.5 w-2.5" />
                               )}
-                              <span>测试 SSH</span>
+                              <span>测试</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedServerId(server.id);
+                                setWorkspaceTab('docker');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.06] bg-white/[0.025] px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-400/35 hover:bg-cyan-500/12 hover:text-cyan-200"
+                              title="管理此节点 Docker 容器"
+                            >
+                              <Box className="h-2.5 w-2.5" />
+                              <span>容器</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => handleOpenTerminalTab(server.id)}
                               className="inline-flex items-center gap-1 rounded-lg border border-white/[0.06] bg-white/[0.025] px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-indigo-400/35 hover:bg-indigo-500/15 hover:text-indigo-200"
-                              title="打开此节点 Web SSH 终端标签页"
+                              title="按需打开此节点 Web SSH 终端标签页"
                             >
                               <TerminalIcon className="h-2.5 w-2.5" />
                               <span>终端</span>
@@ -1176,9 +1318,9 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
 
             {/* Right Main Operations Workspace */}
             <div className="min-w-0 space-y-4">
-              {/* Selected Node Header + 5-Card Bento Telemetry Strip */}
+              {/* Compact Selected Node Identity Bar */}
               {selectedServer && (
-                <section className="bento-card rounded-2xl p-4 sm:p-5">
+                <section className="bento-card rounded-2xl px-4 py-3.5 sm:px-5">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex min-w-0 flex-wrap items-center gap-2.5">
                       <span
@@ -1211,6 +1353,11 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                           </>
                         )}
                       </span>
+                      {selectedServer.region && (
+                        <span className="rounded-md border border-indigo-400/20 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
+                          {selectedServer.region}
+                        </span>
+                      )}
                       {selectedServer.tags.map((tag) => (
                         <span
                           key={tag}
@@ -1249,7 +1396,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                             refreshingNodeId === selectedServer.id && 'animate-spin',
                           )}
                         />
-                        <span>刷新该节点</span>
+                        <span>刷新指标</span>
                       </button>
 
                       <button
@@ -1263,6 +1410,49 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     </div>
                   </div>
 
+                  {/* Compact Live Telemetry Ribbon when working in non-overview tabs */}
+                  {workspaceTab !== 'overview' && metrics && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2.5 font-mono text-[11px] tabular-nums">
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-lg border px-2 py-0.5',
+                          cpuTone.pill,
+                        )}
+                      >
+                        <Cpu className="h-3 w-3" />
+                        CPU {metrics.cpuPercent.toFixed(1)}%
+                      </span>
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-lg border px-2 py-0.5',
+                          memTone.pill,
+                        )}
+                      >
+                        <MemoryStick className="h-3 w-3" />
+                        RAM {metrics.memPercent.toFixed(1)}% ({formatMemGB(metrics.memUsedMB)}/{formatMemGB(metrics.memTotalMB)}G)
+                      </span>
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-lg border px-2 py-0.5',
+                          diskTone.pill,
+                        )}
+                      >
+                        <HardDrive className="h-3 w-3" />
+                        磁盘 {metrics.diskPercent.toFixed(1)}%
+                      </span>
+                      {metrics.dockerTotal != null && (
+                        <span className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/25 bg-cyan-500/10 px-2 py-0.5 text-cyan-300">
+                          <Box className="h-3 w-3" />
+                          Docker {metrics.dockerRunning ?? 0}/{metrics.dockerTotal}
+                        </span>
+                      )}
+                      <span className="inline-flex items-center gap-1 rounded-lg border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-slate-400">
+                        <Activity className="h-3 w-3" />
+                        负载 {metrics.loadAvg[0].toFixed(2)} · {metrics.rttMs}ms
+                      </span>
+                    </div>
+                  )}
+
                   {selectedServer.lastError &&
                     selectedServer.lastStatus === 'offline' && (
                       <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-400/25 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
@@ -1272,261 +1462,78 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                         </span>
                       </div>
                     )}
-
-                  {/* 5-Card Bento Telemetry Strip */}
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
-                    {/* 1. CPU */}
-                    <div className="bento-inset rounded-2xl p-3.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <Cpu className="h-3.5 w-3.5 text-indigo-400" />
-                          CPU 占用
-                        </span>
-                        {metrics?.temperatureC != null && (
-                          <span className="inline-flex items-center gap-0.5 rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
-                            <Thermometer className="h-2.5 w-2.5" />
-                            {Math.round(metrics.temperatureC)}°C
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-2 flex items-baseline justify-between gap-2">
-                        <span
-                          className={cn(
-                            'font-mono text-xl font-semibold tabular-nums',
-                            metrics ? cpuTone.text : 'text-slate-500',
-                          )}
-                        >
-                          {metrics ? `${metrics.cpuPercent.toFixed(1)}%` : '—'}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                          {metrics ? `${metrics.cpuCores} 核` : '待采集'}
-                        </span>
-                      </div>
-                      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className={cn(
-                            'h-full rounded-full bg-gradient-to-r transition-all duration-500',
-                            metrics ? cpuTone.bar : 'from-slate-600 to-slate-600',
-                          )}
-                          style={{
-                            width: `${
-                              metrics
-                                ? Math.min(100, Math.max(2, metrics.cpuPercent))
-                                : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    {/* 2. Memory */}
-                    <div className="bento-inset rounded-2xl p-3.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <MemoryStick className="h-3.5 w-3.5 text-emerald-400" />
-                          内存占用
-                        </span>
-                      </div>
-                      <div className="mt-2 flex items-baseline justify-between gap-2">
-                        <span
-                          className={cn(
-                            'font-mono text-xl font-semibold tabular-nums',
-                            metrics ? memTone.text : 'text-slate-500',
-                          )}
-                        >
-                          {metrics ? `${metrics.memPercent.toFixed(1)}%` : '—'}
-                        </span>
-                        <span className="truncate font-mono text-[11px] text-slate-400 tabular-nums">
-                          {metrics
-                            ? `${formatMemGB(metrics.memUsedMB)} / ${formatMemGB(
-                                metrics.memTotalMB,
-                              )} GB`
-                            : '待采集'}
-                        </span>
-                      </div>
-                      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className={cn(
-                            'h-full rounded-full bg-gradient-to-r transition-all duration-500',
-                            metrics ? memTone.bar : 'from-slate-600 to-slate-600',
-                          )}
-                          style={{
-                            width: `${
-                              metrics
-                                ? Math.min(100, Math.max(2, metrics.memPercent))
-                                : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    {/* 3. Disk */}
-                    <div className="bento-inset rounded-2xl p-3.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <HardDrive className="h-3.5 w-3.5 text-sky-400" />
-                          磁盘空间
-                        </span>
-                      </div>
-                      <div className="mt-2 flex items-baseline justify-between gap-2">
-                        <span
-                          className={cn(
-                            'font-mono text-xl font-semibold tabular-nums',
-                            metrics ? diskTone.text : 'text-slate-500',
-                          )}
-                        >
-                          {metrics ? `${metrics.diskPercent.toFixed(1)}%` : '—'}
-                        </span>
-                        <span className="truncate font-mono text-[11px] text-slate-400 tabular-nums">
-                          {metrics
-                            ? `${formatDiskGB(metrics.diskUsedGB)} / ${formatDiskGB(
-                                metrics.diskTotalGB,
-                              )}`
-                            : '待采集'}
-                        </span>
-                      </div>
-                      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className={cn(
-                            'h-full rounded-full bg-gradient-to-r transition-all duration-500',
-                            metrics ? diskTone.bar : 'from-slate-600 to-slate-600',
-                          )}
-                          style={{
-                            width: `${
-                              metrics
-                                ? Math.min(100, Math.max(2, metrics.diskPercent))
-                                : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    {/* 4. System Load & Uptime */}
-                    <div className="bento-inset rounded-2xl p-3.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <Activity className="h-3.5 w-3.5 text-amber-400" />
-                          系统负载
-                        </span>
-                        {metrics && (
-                          <span className="font-mono text-[10px] text-emerald-300 tabular-nums">
-                            {metrics.rttMs}ms
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-2 flex items-baseline justify-between gap-1">
-                        <span className="truncate font-mono text-base font-semibold text-white tabular-nums">
-                          {metrics
-                            ? metrics.loadAvg
-                                .map((n) => n.toFixed(2))
-                                .join(' ')
-                            : '—'}
-                        </span>
-                      </div>
-                      <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                        <span
-                          className="truncate"
-                          title={metrics?.os || undefined}
-                        >
-                          {metrics?.os || '等待采集 OS'}
-                        </span>
-                        <span className="shrink-0 font-mono text-slate-300 tabular-nums">
-                          {metrics ? formatUptime(metrics.uptimeSeconds) : '—'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* 5. Docker Containers */}
-                    <div className="bento-inset col-span-2 rounded-2xl p-3.5 sm:col-span-1">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <Box className="h-3.5 w-3.5 text-cyan-400" />
-                          Docker 容器
-                        </span>
-                        {metrics?.dockerTotal != null && (
-                          <span className="rounded bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                            运行中
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-2 flex items-baseline justify-between gap-2">
-                        {metrics?.dockerTotal != null ? (
-                          <>
-                            <span className="font-mono text-xl font-semibold text-cyan-300 tabular-nums">
-                              {metrics.dockerRunning ?? 0}
-                              <span className="mx-1 text-sm text-slate-500">/</span>
-                              <span className="text-base text-slate-300">
-                                {metrics.dockerTotal}
-                              </span>
-                            </span>
-                            <span className="text-[11px] text-slate-400">
-                              运行中
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-sm font-medium text-slate-500">
-                            {metrics ? '未检测到 Docker' : '—'}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-500"
-                          style={{
-                            width: `${
-                              metrics?.dockerTotal && metrics.dockerTotal > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round(
-                                      ((metrics.dockerRunning ?? 0) /
-                                        metrics.dockerTotal) *
-                                        100,
-                                    ),
-                                  )
-                                : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
                 </section>
               )}
 
-              {/* Lower Split Pane: Left Multi-Tab Ops + Right Quick Snippets */}
+              {/* Lower Split Pane: Left 5-Tab Ops Workspace + Right Quick Snippets */}
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_328px] 2xl:grid-cols-[minmax(0,1fr)_356px]">
-                {/* Left Wide Pane: Web SSH Terminal / Batch Exec Results / Audit Logs */}
-                <section className="bento-card flex min-h-[580px] flex-col overflow-hidden rounded-2xl">
-                  {/* Primary Workspace Mode Tabs */}
+                {/* Left Wide Pane: Overview / Docker / Web SSH Terminal / Batch Results / Audit */}
+                <section className="bento-card flex min-h-[600px] flex-col overflow-hidden rounded-2xl">
+                  {/* Primary 5 Workspace Mode Tabs */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5">
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {/* 1. Server Overview (Default) */}
+                      <button
+                        type="button"
+                        onClick={() => setWorkspaceTab('overview')}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all',
+                          workspaceTab === 'overview'
+                            ? 'border-indigo-400/35 bg-indigo-500/15 text-white shadow-sm'
+                            : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
+                        )}
+                      >
+                        <LayoutDashboard className="h-3.5 w-3.5 text-emerald-400" />
+                        <span>服务器概览</span>
+                      </button>
+
+                      {/* 2. Docker Containers */}
+                      <button
+                        type="button"
+                        onClick={() => setWorkspaceTab('docker')}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all',
+                          workspaceTab === 'docker'
+                            ? 'border-cyan-400/35 bg-cyan-500/15 text-white shadow-sm'
+                            : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
+                        )}
+                      >
+                        <Box className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>Docker 容器</span>
+                        {metrics?.dockerTotal != null && (
+                          <span className="rounded-full bg-cyan-500/18 px-1.5 py-0.2 font-mono text-[10px] text-cyan-200 tabular-nums">
+                            {metrics.dockerRunning ?? 0}
+                          </span>
+                        )}
+                      </button>
+
+                      {/* 3. Web SSH Terminal (On-Demand) */}
                       <button
                         type="button"
                         onClick={() => setWorkspaceTab('terminal')}
                         className={cn(
                           'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all',
                           workspaceTab === 'terminal'
-                            ? 'border-indigo-400/35 bg-indigo-500/15 text-white shadow-sm'
+                            ? 'border-emerald-400/35 bg-emerald-500/15 text-white shadow-sm'
                             : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
                         )}
                       >
                         <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" />
                         <span>Web SSH 终端</span>
                         {openTerminalIds.length > 0 && (
-                          <span className="rounded-full bg-white/[0.08] px-1.5 py-0.2 font-mono text-[10px] text-slate-200 tabular-nums">
+                          <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.2 font-mono text-[10px] text-emerald-200 tabular-nums">
                             {openTerminalIds.length}
                           </span>
                         )}
                       </button>
 
+                      {/* 4. Batch Execution Results */}
                       <button
                         type="button"
-                        onClick={() => setWorkspaceTab('results')}
+                        onClick={() => setWorkspaceTab('batch')}
                         className={cn(
                           'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all',
-                          workspaceTab === 'results'
+                          workspaceTab === 'batch'
                             ? 'border-indigo-400/35 bg-indigo-500/15 text-white shadow-sm'
                             : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
                         )}
@@ -1540,13 +1547,14 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                         )}
                       </button>
 
+                      {/* 5. Audit Logs */}
                       <button
                         type="button"
                         onClick={() => setWorkspaceTab('audit')}
                         className={cn(
                           'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all',
                           workspaceTab === 'audit'
-                            ? 'border-indigo-400/35 bg-indigo-500/15 text-white shadow-sm'
+                            ? 'border-amber-400/35 bg-amber-500/15 text-white shadow-sm'
                             : 'border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
                         )}
                       >
@@ -1569,7 +1577,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                       </button>
                     )}
 
-                    {workspaceTab === 'results' && (
+                    {workspaceTab === 'batch' && (
                       <button
                         type="button"
                         onClick={openBatchModal}
@@ -1581,112 +1589,655 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     )}
                   </div>
 
-                  {/* TAB 1: Multi-Tab Web SSH Terminal (stays mounted when switching workspaceTab so live PTY sessions do not drop) */}
+                  {/* ======================================================= */}
+                  {/* TAB 1: SERVER OVERVIEW (Default Landing View)           */}
+                  {/* ======================================================= */}
+                  {workspaceTab === 'overview' && selectedServer && (
+                    <div className="flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
+                      {/* Multi-Node Cluster Status Matrix (when > 1 server) */}
+                      {servers.length > 1 && (
+                        <div>
+                          <div className="mb-2.5 flex items-center justify-between px-0.5">
+                            <div className="flex items-center gap-2">
+                              <Globe className="h-3.5 w-3.5 text-indigo-400" />
+                              <h3 className="text-xs font-semibold tracking-wide text-slate-200">
+                                集群节点状态矩阵
+                              </h3>
+                              <span className="rounded-full bg-white/[0.06] px-2 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+                                {onlineCount}/{servers.length} 在线
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-500">
+                              点击任意节点卡片快速切换聚焦
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 2xl:grid-cols-3">
+                            {servers.map((node) => {
+                              const active = node.id === selectedServer.id;
+                              const nm = node.lastMetrics;
+                              const nCpuTone = getMetricTone(nm?.cpuPercent ?? 0);
+                              const nMemTone = getMetricTone(nm?.memPercent ?? 0);
+                              const nDiskTone = getMetricTone(nm?.diskPercent ?? 0);
+
+                              return (
+                                <button
+                                  key={node.id}
+                                  type="button"
+                                  onClick={() => handleSelectServer(node.id)}
+                                  className={cn(
+                                    'bento-tile flex flex-col justify-between rounded-2xl p-3 text-left transition-all',
+                                    active
+                                      ? 'border-indigo-400/45 ring-1 ring-indigo-400/30'
+                                      : 'border-white/[0.07]',
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span
+                                        className={cn(
+                                          'h-2 w-2 shrink-0 rounded-full',
+                                          node.lastStatus === 'online' &&
+                                            'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]',
+                                          node.lastStatus === 'offline' &&
+                                            'bg-rose-400',
+                                          node.lastStatus === 'unknown' &&
+                                            'bg-slate-500',
+                                        )}
+                                      />
+                                      <span className="truncate text-xs font-semibold text-white">
+                                        {node.name}
+                                      </span>
+                                      {node.region && (
+                                        <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
+                                          {node.region}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                                      {nm ? `${nm.rttMs}ms` : node.lastStatus === 'offline' ? '离线' : '—'}
+                                    </span>
+                                  </div>
+
+                                  <div className="mt-2.5 grid grid-cols-4 gap-1.5 font-mono text-[10px] tabular-nums">
+                                    <div className="bento-inset rounded-lg px-2 py-1">
+                                      <div className="text-[9px] text-slate-500">CPU</div>
+                                      <div className={cn('font-semibold', nm ? nCpuTone.text : 'text-slate-500')}>
+                                        {nm ? `${Math.round(nm.cpuPercent)}%` : '—'}
+                                      </div>
+                                    </div>
+                                    <div className="bento-inset rounded-lg px-2 py-1">
+                                      <div className="text-[9px] text-slate-500">RAM</div>
+                                      <div className={cn('font-semibold', nm ? nMemTone.text : 'text-slate-500')}>
+                                        {nm ? `${Math.round(nm.memPercent)}%` : '—'}
+                                      </div>
+                                    </div>
+                                    <div className="bento-inset rounded-lg px-2 py-1">
+                                      <div className="text-[9px] text-slate-500">磁盘</div>
+                                      <div className={cn('font-semibold', nm ? nDiskTone.text : 'text-slate-500')}>
+                                        {nm ? `${Math.round(nm.diskPercent)}%` : '—'}
+                                      </div>
+                                    </div>
+                                    <div className="bento-inset rounded-lg px-2 py-1">
+                                      <div className="text-[9px] text-slate-500">Docker</div>
+                                      <div className="font-semibold text-cyan-300">
+                                        {nm?.dockerTotal != null
+                                          ? `${nm.dockerRunning ?? 0}/${nm.dockerTotal}`
+                                          : '—'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Middle Detailed 2-Column Bento: Specs + Live Resource Health */}
+                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                        {/* Left Card: System & Network Specifications */}
+                        <div className="bento-inset flex flex-col justify-between rounded-2xl p-4">
+                          <div>
+                            <div className="mb-3 flex items-center justify-between">
+                              <h3 className="inline-flex items-center gap-2 text-xs font-semibold text-white">
+                                <Server className="h-3.5 w-3.5 text-indigo-400" />
+                                <span>系统与网络规格</span>
+                              </h3>
+                              <span
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+                                  selectedServer.lastStatus === 'online'
+                                    ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                                    : selectedServer.lastStatus === 'offline'
+                                      ? 'border-rose-400/25 bg-rose-500/10 text-rose-300'
+                                      : 'border-white/[0.08] bg-white/[0.04] text-slate-400',
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    'h-1.5 w-1.5 rounded-full',
+                                    selectedServer.lastStatus === 'online'
+                                      ? 'bg-emerald-400'
+                                      : selectedServer.lastStatus === 'offline'
+                                        ? 'bg-rose-400'
+                                        : 'bg-slate-500',
+                                  )}
+                                />
+                                {selectedServer.lastStatus === 'online'
+                                  ? '在线正常'
+                                  : selectedServer.lastStatus === 'offline'
+                                    ? '连接离线'
+                                    : '等待检测'}
+                              </span>
+                            </div>
+
+                            <dl className="divide-y divide-white/[0.05] text-xs">
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">主机名</dt>
+                                <dd className="truncate font-mono text-slate-100">
+                                  {metrics?.hostname || '—'}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">系统与内核</dt>
+                                <dd
+                                  className="truncate text-right font-mono text-slate-100"
+                                  title={metrics?.os || undefined}
+                                >
+                                  {metrics?.os || '等待采集'}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">连接地址</dt>
+                                <dd className="truncate font-mono text-slate-200">
+                                  {selectedServer.username}@{selectedServer.host}:
+                                  {selectedServer.port}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">地区 / 标签</dt>
+                                <dd className="flex flex-wrap items-center justify-end gap-1">
+                                  {selectedServer.region ? (
+                                    <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                                      {selectedServer.region}
+                                    </span>
+                                  ) : null}
+                                  {selectedServer.tags.length > 0 ? (
+                                    selectedServer.tags.map((tag) => (
+                                      <span
+                                        key={tag}
+                                        className="rounded border border-white/[0.07] bg-white/[0.03] px-1.5 py-0.5 text-[10px] text-slate-300"
+                                      >
+                                        #{tag}
+                                      </span>
+                                    ))
+                                  ) : !selectedServer.region ? (
+                                    <span className="text-slate-500">—</span>
+                                  ) : null}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">认证方式</dt>
+                                <dd className="inline-flex items-center gap-1.5 text-emerald-300">
+                                  {selectedServer.authType === 'privateKey' ? (
+                                    <KeyRound className="h-3 w-3" />
+                                  ) : (
+                                    <Lock className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {selectedServer.authType === 'privateKey'
+                                      ? 'SSH 私钥'
+                                      : 'SSH 密码'}{' '}
+                                    · AES-256-GCM
+                                  </span>
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">SSH 延迟 RTT</dt>
+                                <dd className="font-mono text-emerald-300 tabular-nums">
+                                  {metrics ? `${metrics.rttMs} ms` : '—'}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">
+                                  系统负载 (1m/5m/15m)
+                                </dt>
+                                <dd className="font-mono text-slate-100 tabular-nums">
+                                  {metrics
+                                    ? metrics.loadAvg
+                                        .map((n) => n.toFixed(2))
+                                        .join(' / ')
+                                    : '—'}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 py-2">
+                                <dt className="shrink-0 text-slate-400">持续运行时间</dt>
+                                <dd className="font-mono text-slate-200 tabular-nums">
+                                  {metrics
+                                    ? formatUptime(metrics.uptimeSeconds)
+                                    : '—'}
+                                </dd>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 pt-2">
+                                <dt className="shrink-0 text-slate-400">最后采集时间</dt>
+                                <dd className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 tabular-nums">
+                                  <Clock className="h-3 w-3" />
+                                  <span>
+                                    {formatShortTime(
+                                      metrics?.collectedAt ||
+                                        selectedServer.lastCheckedAt,
+                                    )}
+                                  </span>
+                                </dd>
+                              </div>
+                            </dl>
+                          </div>
+                        </div>
+
+                        {/* Right Card: Real-Time Resource Health Details */}
+                        <div className="bento-inset flex flex-col justify-between gap-3.5 rounded-2xl p-4">
+                          <div className="flex items-center justify-between">
+                            <h3 className="inline-flex items-center gap-2 text-xs font-semibold text-white">
+                              <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                              <span>实时资源健康详情</span>
+                            </h3>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {metrics ? '实时遥测正常' : '点击刷新采集数据'}
+                            </span>
+                          </div>
+
+                          <div className="space-y-3.5">
+                            {/* CPU Detailed Block */}
+                            <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                                  <Cpu className="h-3.5 w-3.5 text-indigo-400" />
+                                  <span>CPU 处理器</span>
+                                  {metrics && (
+                                    <span className="font-mono text-[11px] text-slate-400">
+                                      ({metrics.cpuCores} 核)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  {metrics?.temperatureC != null && (
+                                    <span className="inline-flex items-center gap-0.5 rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+                                      <Thermometer className="h-2.5 w-2.5" />
+                                      {Math.round(metrics.temperatureC)}°C
+                                    </span>
+                                  )}
+                                  <span
+                                    className={cn(
+                                      'font-mono text-sm font-semibold tabular-nums',
+                                      metrics ? cpuTone.text : 'text-slate-500',
+                                    )}
+                                  >
+                                    {metrics
+                                      ? `${metrics.cpuPercent.toFixed(1)}%`
+                                      : '—'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/[0.06]">
+                                <div
+                                  className={cn(
+                                    'h-full rounded-full bg-gradient-to-r transition-all duration-500',
+                                    metrics
+                                      ? cpuTone.bar
+                                      : 'from-slate-600 to-slate-600',
+                                  )}
+                                  style={{
+                                    width: `${
+                                      metrics
+                                        ? Math.min(100, Math.max(2, metrics.cpuPercent))
+                                        : 0
+                                    }%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            {/* Memory Detailed Block */}
+                            <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                                  <MemoryStick className="h-3.5 w-3.5 text-emerald-400" />
+                                  <span>内存占用</span>
+                                </div>
+                                <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                                  <span className="text-[11px] text-slate-400">
+                                    {metrics
+                                      ? `${formatMemGB(metrics.memUsedMB)} / ${formatMemGB(metrics.memTotalMB)} GB`
+                                      : '待采集'}
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      'text-sm font-semibold',
+                                      metrics ? memTone.text : 'text-slate-500',
+                                    )}
+                                  >
+                                    {metrics
+                                      ? `${metrics.memPercent.toFixed(1)}%`
+                                      : '—'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/[0.06]">
+                                <div
+                                  className={cn(
+                                    'h-full rounded-full bg-gradient-to-r transition-all duration-500',
+                                    metrics
+                                      ? memTone.bar
+                                      : 'from-slate-600 to-slate-600',
+                                  )}
+                                  style={{
+                                    width: `${
+                                      metrics
+                                        ? Math.min(100, Math.max(2, metrics.memPercent))
+                                        : 0
+                                    }%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            {/* Root Disk Detailed Block */}
+                            <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                                  <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+                                  <span>根分区磁盘</span>
+                                </div>
+                                <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                                  <span className="text-[11px] text-slate-400">
+                                    {metrics
+                                      ? `${formatDiskGB(metrics.diskUsedGB)} / ${formatDiskGB(metrics.diskTotalGB)}`
+                                      : '待采集'}
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      'text-sm font-semibold',
+                                      metrics ? diskTone.text : 'text-slate-500',
+                                    )}
+                                  >
+                                    {metrics
+                                      ? `${metrics.diskPercent.toFixed(1)}%`
+                                      : '—'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/[0.06]">
+                                <div
+                                  className={cn(
+                                    'h-full rounded-full bg-gradient-to-r transition-all duration-500',
+                                    metrics
+                                      ? diskTone.bar
+                                      : 'from-slate-600 to-slate-600',
+                                  )}
+                                  style={{
+                                    width: `${
+                                      metrics
+                                        ? Math.min(100, Math.max(2, metrics.diskPercent))
+                                        : 0
+                                    }%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            {/* Docker Containers Summary + Direct Link */}
+                            <div className="rounded-xl border border-cyan-400/20 bg-cyan-500/[0.05] p-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                                  <Box className="h-3.5 w-3.5 text-cyan-400" />
+                                  <span>Docker 容器运行汇总</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setWorkspaceTab('docker')}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/30 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/25"
+                                >
+                                  <span>管理容器</span>
+                                  <ArrowRight className="h-3 w-3" />
+                                </button>
+                              </div>
+
+                              <div className="mt-2 flex items-baseline justify-between">
+                                {metrics?.dockerTotal != null ? (
+                                  <>
+                                    <div className="font-mono text-lg font-semibold text-cyan-300 tabular-nums">
+                                      {metrics.dockerRunning ?? 0}
+                                      <span className="mx-1 text-xs text-slate-500">
+                                        /
+                                      </span>
+                                      <span className="text-sm text-slate-300">
+                                        {metrics.dockerTotal}
+                                      </span>
+                                      <span className="ml-1.5 font-sans text-[11px] font-normal text-slate-400">
+                                        运行中
+                                      </span>
+                                    </div>
+                                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                      已停止{' '}
+                                      {Math.max(
+                                        0,
+                                        metrics.dockerTotal -
+                                          (metrics.dockerRunning ?? 0),
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-xs text-slate-400">
+                                    {metrics
+                                      ? '未在遥测中检测到 Docker（可点右侧进入检测）'
+                                      : '等待遥测采集'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Bottom Quick Action Bar */}
+                      <div className="bento-inset flex flex-wrap items-center justify-between gap-2.5 rounded-2xl p-3.5">
+                        <span className="text-xs font-medium text-slate-400">
+                          快捷运维动作
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setWorkspaceTab('docker')}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/30 bg-cyan-500/12 px-3 py-1.5 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-500/22"
+                          >
+                            <Box className="h-3.5 w-3.5" />
+                            <span>管理 Docker 容器</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTerminalTab(selectedServer.id)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/22"
+                          >
+                            <TerminalIcon className="h-3.5 w-3.5" />
+                            <span>打开 Web SSH 终端</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleTestNode(selectedServer)}
+                            disabled={testingNodeId === selectedServer.id}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/[0.18] hover:bg-white/[0.07] disabled:opacity-50"
+                          >
+                            {testingNodeId === selectedServer.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wifi className="h-3.5 w-3.5 text-sky-400" />
+                            )}
+                            <span>测试 SSH 握手</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRefreshNode(selectedServer)}
+                            disabled={refreshingNodeId === selectedServer.id}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/[0.18] hover:bg-white/[0.07] disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={cn(
+                                'h-3.5 w-3.5 text-indigo-400',
+                                refreshingNodeId === selectedServer.id &&
+                                  'animate-spin',
+                              )}
+                            />
+                            <span>刷新实时指标</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={openBatchModal}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/30 bg-indigo-500/12 px-3 py-1.5 text-xs font-medium text-indigo-200 transition-colors hover:bg-indigo-500/22"
+                          >
+                            <Layers className="h-3.5 w-3.5" />
+                            <span>多节点批量巡检</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* ======================================================= */}
+                  {/* TAB 2: DOCKER CONTAINER MANAGEMENT                      */}
+                  {/* ======================================================= */}
+                  {workspaceTab === 'docker' && selectedServer && (
+                    <DockerManager
+                      server={selectedServer}
+                      onEnterShell={handleEnterContainerShell}
+                      onMutated={handleDockerMutated}
+                    />
+                  )}
+
+                  {/* ======================================================= */}
+                  {/* TAB 3: ON-DEMAND MULTI-TAB WEB SSH TERMINAL             */}
+                  {/* (Stays mounted when switching tabs so active PTYs live) */}
+                  {/* ======================================================= */}
                   <div
                     className={cn(
                       'flex flex-1 flex-col',
                       workspaceTab !== 'terminal' && 'hidden',
                     )}
                   >
-                    {/* Multi-Server Terminal Session Tab Bar */}
-                    <div className="flex items-center gap-1.5 overflow-x-auto border-b border-white/[0.06] bg-[#090C12] px-3 py-2 no-scrollbar">
-                      {openTerminalIds.map((termServerId) => {
-                        const s = serverMap.get(termServerId);
-                        if (!s) return null;
-                        const isActiveTab = activeTerminalId === termServerId;
-                        return (
-                          <div
-                            key={termServerId}
-                            role="tab"
-                            aria-selected={isActiveTab}
-                            tabIndex={0}
-                            onClick={() => {
-                              setActiveTerminalId(termServerId);
-                              setSelectedServerId(termServerId);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
+                    {/* Multi-Server Terminal Session Tab Bar (only shown when at least 1 PTY session is open) */}
+                    {openTerminalIds.length > 0 && (
+                      <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-white/[0.06] bg-[#090C12] px-3 py-2">
+                        {openTerminalIds.map((termServerId) => {
+                          const s = serverMap.get(termServerId);
+                          if (!s) return null;
+                          const isActiveTab = activeTerminalId === termServerId;
+                          return (
+                            <div
+                              key={termServerId}
+                              role="tab"
+                              aria-selected={isActiveTab}
+                              tabIndex={0}
+                              onClick={() => {
                                 setActiveTerminalId(termServerId);
                                 setSelectedServerId(termServerId);
-                              }
-                            }}
-                            className={cn(
-                              'group inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs transition-all',
-                              isActiveTab
-                                ? 'border-emerald-400/35 bg-[#111723] font-medium text-white shadow-sm'
-                                : 'border-white/[0.05] bg-white/[0.02] text-slate-400 hover:border-white/[0.12] hover:text-slate-200',
-                            )}
-                          >
-                            <span
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setActiveTerminalId(termServerId);
+                                  setSelectedServerId(termServerId);
+                                }
+                              }}
                               className={cn(
-                                'h-1.5 w-1.5 rounded-full',
+                                'group inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs transition-all',
                                 isActiveTab
-                                  ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]'
-                                  : 'bg-slate-500',
+                                  ? 'border-emerald-400/35 bg-[#111723] font-medium text-white shadow-sm'
+                                  : 'border-white/[0.05] bg-white/[0.02] text-slate-400 hover:border-white/[0.12] hover:text-slate-200',
                               )}
-                            />
-                            <span className="max-w-[140px] truncate">
-                              {s.name}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) =>
-                                handleCloseTerminalTab(termServerId, e)
-                              }
-                              aria-label={`关闭 ${s.name} 终端`}
-                              className="rounded p-0.5 text-slate-500 transition-colors hover:bg-white/[0.08] hover:text-rose-300"
                             >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
+                              <span
+                                className={cn(
+                                  'h-1.5 w-1.5 rounded-full',
+                                  isActiveTab
+                                    ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]'
+                                    : 'bg-slate-500',
+                                )}
+                              />
+                              <span className="max-w-[140px] truncate">
+                                {s.name}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) =>
+                                  handleCloseTerminalTab(termServerId, e)
+                                }
+                                aria-label={`关闭 ${s.name} 终端`}
+                                className="rounded p-0.5 text-slate-500 transition-colors hover:bg-white/[0.08] hover:text-rose-300"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
 
-                      {/* Instant pill to open currently selected server if it does not yet have a tab */}
-                      {selectedServer &&
-                        !openTerminalIds.includes(selectedServer.id) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleOpenTerminalTab(selectedServer.id)
-                            }
-                            className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-dashed border-indigo-400/35 bg-indigo-500/[0.08] px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 transition-colors hover:bg-indigo-500/20"
-                          >
-                            <Plus className="h-3 w-3" />
-                            <span>打开 {selectedServer.name} 终端</span>
-                          </button>
-                        )}
-                    </div>
-
-                    {/* Active & Background Mounted XTermPanels */}
-                    <div className="xterm-preserve-dark relative flex-1 bg-[#06080C]">
-                      {openTerminalIds.length === 0 ? (
-                        <div className="flex h-full min-h-[460px] flex-col items-center justify-center p-8 text-center">
-                          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03]">
-                            <TerminalIcon className="h-6 w-6 text-slate-400" />
-                          </div>
-                          <p className="mt-3 text-sm font-medium text-slate-200">
-                            当前没有打开的 SSH 终端会话
-                          </p>
-                          <p className="mt-1 text-xs text-slate-500">
-                            点击下方按钮或左侧任意服务器的「终端」图标即可建立加密 PTY 通道
-                          </p>
-                          {selectedServer && (
+                        {/* Instant pill to open currently selected server if it does not yet have a tab */}
+                        {selectedServer &&
+                          !openTerminalIds.includes(selectedServer.id) && (
                             <button
                               type="button"
                               onClick={() =>
                                 handleOpenTerminalTab(selectedServer.id)
                               }
-                              className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-4 py-2 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-dashed border-indigo-400/35 bg-indigo-500/[0.08] px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 transition-colors hover:bg-indigo-500/20"
                             >
-                              <TerminalIcon className="h-3.5 w-3.5" />
-                              <span>连接 {selectedServer.name} SSH 终端</span>
+                              <Plus className="h-3 w-3" />
+                              <span>连接 {selectedServer.name} 终端</span>
                             </button>
                           )}
+                      </div>
+                    )}
+
+                    {/* Active & Background Mounted XTermPanels OR On-Demand Launch Card */}
+                    {openTerminalIds.length === 0 ? (
+                      <div className="flex flex-1 min-h-[480px] flex-col items-center justify-center p-8 text-center">
+                        <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-400/25 bg-emerald-500/10 shadow-[0_0_32px_-8px_rgba(52,211,153,0.45)]">
+                          <TerminalIcon className="h-7 w-7 text-emerald-300" />
                         </div>
-                      ) : (
-                        openTerminalIds.map((termServerId) => {
+                        <h3 className="mt-4 text-base font-semibold text-white">
+                          按需连接 Web SSH 终端
+                        </h3>
+                        <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
+                          为节省服务器连接与 PTY 资源，切换节点默认不会自动建立 SSH 会话。点击下方按钮、左侧节点「终端」或 Docker 容器「进终端」即可按需建立加密终端隧道。
+                        </p>
+                        {selectedServer && (
+                          <div className="mt-5 flex flex-col items-center gap-3">
+                            <div className="bento-inset inline-flex items-center gap-2 rounded-xl px-3.5 py-2 font-mono text-xs text-slate-300">
+                              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                              <span>
+                                {selectedServer.username}@{selectedServer.host}:
+                                {selectedServer.port}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleOpenTerminalTab(selectedServer.id)
+                              }
+                              className="inline-flex items-center gap-2 rounded-2xl border border-emerald-400/40 bg-gradient-to-r from-emerald-500 to-indigo-500 px-5 py-2.5 text-xs font-semibold text-white shadow-[0_10px_28px_-8px_rgba(16,185,129,0.55)] transition-all hover:brightness-110"
+                            >
+                              <TerminalIcon className="h-4 w-4" />
+                              <span>连接当前节点终端（{selectedServer.name}）</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="xterm-preserve-dark relative flex-1 bg-[#06080C]">
+                        {openTerminalIds.map((termServerId) => {
                           const s = serverMap.get(termServerId);
                           if (!s) return null;
                           const isVisible =
@@ -1709,13 +2260,15 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                               />
                             </div>
                           );
-                        })
-                      )}
-                    </div>
+                        })}
+                      </div>
+                    )}
                   </div>
 
-                  {/* TAB 2: Batch / Silent Execution Results */}
-                  {workspaceTab === 'results' && (
+                  {/* ======================================================= */}
+                  {/* TAB 4: BATCH / SILENT EXECUTION RESULTS                 */}
+                  {/* ======================================================= */}
+                  {workspaceTab === 'batch' && (
                     <div className="flex-1 overflow-y-auto p-4">
                       {!execBatch ? (
                         <div className="flex min-h-[440px] flex-col items-center justify-center text-center">
@@ -1872,22 +2425,24 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                     </div>
                   )}
 
-                  {/* TAB 3: SSH Audit Logs */}
+                  {/* ======================================================= */}
+                  {/* TAB 5: SSH & DOCKER OPERATION AUDIT LOGS                */}
+                  {/* ======================================================= */}
                   {workspaceTab === 'audit' && (
                     <div className="flex-1 overflow-y-auto p-4">
                       {loadingAudit && auditLogs.length === 0 ? (
                         <div className="flex min-h-[380px] items-center justify-center gap-2 text-xs text-slate-400">
                           <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-                          <span>正在加载最近 50 条 SSH 操作审计日志...</span>
+                          <span>正在加载最近 50 条操作审计日志...</span>
                         </div>
                       ) : auditLogs.length === 0 ? (
                         <div className="flex min-h-[380px] flex-col items-center justify-center text-center">
                           <History className="h-8 w-8 text-slate-600" />
                           <p className="mt-3 text-sm text-slate-300">
-                            暂无 SSH 审计日志
+                            暂无操作审计日志
                           </p>
                           <p className="mt-1 text-xs text-slate-500">
-                            所有握手测试、终端会话与命令执行都将自动记录于此
+                            所有握手测试、容器启停、终端会话与命令执行都将自动记录于此
                           </p>
                         </div>
                       ) : (
@@ -2082,7 +2637,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
 
                   {/* Category Filter Pills */}
                   {snippetCategories.length > 1 && (
-                    <div className="flex items-center gap-1.5 overflow-x-auto border-b border-white/[0.05] px-3.5 py-2 no-scrollbar">
+                    <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-white/[0.05] px-3.5 py-2">
                       <button
                         type="button"
                         onClick={() => setSnippetCategoryFilter('ALL')}
@@ -2128,6 +2683,13 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                       filteredSnippets.map((snippet) => {
                         const isRunning = runningSnippetId === snippet.id;
                         const isDeleting = deletingSnippetId === snippet.id;
+                        const sendTargetName =
+                          (workspaceTab === 'terminal'
+                            ? activeTerminalServer?.name
+                            : selectedServer?.name) ??
+                          selectedServer?.name ??
+                          activeTerminalServer?.name;
+
                         return (
                           <div
                             key={snippet.id}
@@ -2159,10 +2721,8 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                                     handleSendSnippetToTerminal(snippet)
                                   }
                                   className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 p-1.5 text-emerald-300 transition-colors hover:bg-emerald-500/25"
-                                  title={`发送到当前终端执行${
-                                    activeTerminalServer
-                                      ? ` (${activeTerminalServer.name})`
-                                      : ''
+                                  title={`发送到终端执行${
+                                    sendTargetName ? ` (${sendTargetName})` : ''
                                   }`}
                                 >
                                   <Play className="h-3 w-3" />
@@ -2202,7 +2762,7 @@ export const ServerWorkspace: React.FC<ServerWorkspaceProps> = ({
                               </div>
                             </div>
 
-                            <div className="mt-2 truncate rounded-xl border border-white/[0.05] bg-[#06080C] px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                            <div className="xterm-preserve-dark mt-2 truncate rounded-xl border border-white/[0.05] bg-[#06080C] px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
                               <span className="mr-1.5 text-emerald-400/70">$</span>
                               {snippet.command}
                             </div>

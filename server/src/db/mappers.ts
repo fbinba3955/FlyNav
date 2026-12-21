@@ -38,6 +38,9 @@ const VALID_SSH_AUDIT_ACTIONS = new Set<SshAuditLogDTO['action']>([
   'batch_exec',
   'terminal_open',
   'terminal_close',
+  'docker_start',
+  'docker_stop',
+  'docker_restart',
 ]);
 
 export function parseJsonStringArray(raw: string): string[] {

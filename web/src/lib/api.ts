@@ -4,12 +4,16 @@ import type {
   ApiKeyScope,
   AuthStatusDTO,
   CardSize,
+  DockerActionResultDTO,
+  DockerContainerAction,
+  DockerLogsDTO,
   FetchMetaResultDTO,
   GroupDTO,
   GroupViewMode,
   LinkDTO,
   LinkHealthDTO,
   ServerAuthType,
+  ServerDockerListDTO,
   ServerNodeDTO,
   SiteSettingsDTO,
   SshAuditLogDTO,
@@ -739,6 +743,45 @@ export function getSshAuditLogs(): Promise<SshAuditLogDTO[]> {
   });
 }
 
+// ============================================================================
+// Server Docker Management (Admin Only)
+// ============================================================================
+
+export function getServerDockerContainers(
+  serverId: string,
+): Promise<ServerDockerListDTO> {
+  return request<ServerDockerListDTO>(
+    `${API_BASE}/servers/${encodeURIComponent(serverId)}/docker/containers`,
+    { method: 'GET' },
+  );
+}
+
+export function controlDockerContainer(
+  serverId: string,
+  containerId: string,
+  action: DockerContainerAction,
+): Promise<DockerActionResultDTO> {
+  return request<DockerActionResultDTO>(
+    `${API_BASE}/servers/${encodeURIComponent(serverId)}/docker/containers/${encodeURIComponent(containerId)}/action`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    },
+  );
+}
+
+export function getDockerContainerLogs(
+  serverId: string,
+  containerId: string,
+  tail = 200,
+): Promise<DockerLogsDTO> {
+  const qs = new URLSearchParams({ tail: String(tail) }).toString();
+  return request<DockerLogsDTO>(
+    `${API_BASE}/servers/${encodeURIComponent(serverId)}/docker/containers/${encodeURIComponent(containerId)}/logs?${qs}`,
+    { method: 'GET' },
+  );
+}
+
 export const api = {
   getAuthStatus,
   setupAdmin,
@@ -788,4 +831,7 @@ export const api = {
   createSshSnippet,
   deleteSshSnippet,
   getSshAuditLogs,
+  getServerDockerContainers,
+  controlDockerContainer,
+  getDockerContainerLogs,
 };

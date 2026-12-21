@@ -204,7 +204,7 @@ export function createSshClient(
   });
 }
 
-function runRemoteCommand(
+export function runRemoteCommand(
   client: Client,
   command: string,
   timeoutMs = SSH_EXEC_TIMEOUT_MS,
@@ -302,7 +302,7 @@ function runRemoteCommand(
   });
 }
 
-function safeCloseClient(client: Client | null): void {
+export function safeCloseClient(client: Client | null): void {
   if (!client) return;
   try {
     client.end();

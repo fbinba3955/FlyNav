@@ -11,7 +11,10 @@ import { AdminStudio } from './components/AdminStudio';
 import { AuthGate } from './components/AuthGate';
 import { BentoDashboard } from './components/BentoDashboard';
 import { CommandPalette } from './components/CommandPalette';
-import { ServerWorkspace } from './components/servers/ServerWorkspace';
+import {
+  ServerWorkspace,
+  type ServerWorkspaceInitialTab,
+} from './components/servers/ServerWorkspace';
 import { ToastProvider, useToast } from './components/Toast';
 import { useAuth } from './hooks/useAuth';
 import { useNetworkMode } from './hooks/useNetworkMode';
@@ -79,6 +82,8 @@ const AppShell: React.FC = () => {
   const [metrics, setMetrics] = useState<SystemMetricsDTO | null>(null);
   const [servers, setServers] = useState<ServerNodeDTO[]>([]);
   const [initialServerId, setInitialServerId] = useState<string | null>(null);
+  const [initialServerTab, setInitialServerTab] =
+    useState<ServerWorkspaceInitialTab>('overview');
   const [loadingData, setLoadingData] = useState(true);
   const [refreshingHealth, setRefreshingHealth] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -103,17 +108,34 @@ const AppShell: React.FC = () => {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigate = useCallback((next: AppRoute, serverId?: string) => {
-    const targetPath =
-      next === 'admin' ? '/admin' : next === 'servers' ? '/servers' : '/';
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
-    }
-    setInitialServerId(next === 'servers' ? (serverId ?? null) : null);
-    setRoute(next);
-    setPaletteOpen(false);
-    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-  }, []);
+  const navigate = useCallback(
+    (
+      next: AppRoute,
+      serverId?: string,
+      serverTab?: ServerWorkspaceInitialTab,
+    ) => {
+      const targetPath =
+        next === 'admin' ? '/admin' : next === 'servers' ? '/servers' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+      setInitialServerId(next === 'servers' ? (serverId ?? null) : null);
+      setInitialServerTab(
+        next === 'servers' ? (serverTab ?? 'overview') : 'overview',
+      );
+      setRoute(next);
+      setPaletteOpen(false);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    },
+    [],
+  );
+
+  const openServers = useCallback(
+    (serverId?: string, tab?: ServerWorkspaceInitialTab) => {
+      navigate('servers', serverId, tab ?? 'overview');
+    },
+    [navigate],
+  );
 
   const loadPublicData = useCallback(async () => {
     const [groupsRes, settingsRes, healthRes] = await Promise.allSettled([
@@ -374,6 +396,7 @@ const AppShell: React.FC = () => {
           auth={auth}
           servers={servers}
           initialServerId={initialServerId}
+          initialTab={initialServerTab}
           onRefreshServers={refreshServers}
           onNavigateHome={() => navigate('home')}
           onNavigateAdmin={() => navigate('admin')}
@@ -450,7 +473,7 @@ const AppShell: React.FC = () => {
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onRefreshHealth={() => void handleRefreshHealth()}
           onOpenAdmin={() => navigate('admin')}
-          onOpenServers={(serverId) => navigate('servers', serverId)}
+          onOpenServers={openServers}
           onOpenLink={handleOpenLink}
         />
 

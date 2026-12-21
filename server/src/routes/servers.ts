@@ -15,6 +15,12 @@ import {
   requireAdminOnly,
 } from '../middleware/auth.js';
 import { genId } from '../services/crypto.js';
+import {
+  controlServerDockerContainer,
+  getServerDockerLogs,
+  isValidContainerRef,
+  listServerDockerContainers,
+} from '../services/dockerManager.js';
 import { encryptSecret } from '../services/sshCrypto.js';
 import {
   collectAllMonitoredServers,
@@ -25,9 +31,13 @@ import {
 } from '../services/sshManager.js';
 import {
   createOpenAPIApp,
+  DockerActionResultSchema,
+  DockerContainerActionSchema,
+  DockerLogsSchema,
   errorResponse,
   jsonResponse,
   ServerAuthTypeSchema,
+  ServerDockerListSchema,
   ServerNodeSchema,
   SshAuditLogSchema,
   SshExecResultSchema,
@@ -439,6 +449,142 @@ serversRouter.openapi(execServerRoute, async (c) => {
 
   const result = await execCommandOnServer(row, command, getAdminUsername(c), 'exec');
   return ok(c, result);
+});
+
+// 9a. GET /servers/{id}/docker/containers
+const listServerDockerContainersRoute = createRoute({
+  method: 'get',
+  path: '/servers/{id}/docker/containers',
+  tags: ['SSH Servers'],
+  summary: 'List Docker containers and live resource stats on a remote server via SSH',
+  middleware: [requireAdminOnly()] as const,
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+  },
+  responses: {
+    200: jsonResponse(ServerDockerListSchema, 'Remote server Docker containers'),
+    401: errorResponse('Unauthorized'),
+    403: errorResponse('Admin session required'),
+    404: errorResponse('Server not found'),
+  },
+});
+
+serversRouter.openapi(listServerDockerContainersRoute, async (c) => {
+  const { id } = c.req.valid('param');
+  const row = db.select().from(servers).where(eq(servers.id, id)).get();
+  if (!row) {
+    return fail(c, 'Server not found', 404);
+  }
+
+  const result = await listServerDockerContainers(row);
+  return ok(c, result);
+});
+
+// 9b. POST /servers/{id}/docker/containers/{containerId}/action
+const controlServerDockerContainerRoute = createRoute({
+  method: 'post',
+  path: '/servers/{id}/docker/containers/{containerId}/action',
+  tags: ['SSH Servers'],
+  summary: 'Start, stop, or restart a Docker container on a remote server via SSH',
+  middleware: [requireAdminOnly()] as const,
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      containerId: z.string().min(1),
+    }),
+    body: {
+      content: {
+        'application/json': {
+          schema: z.object({
+            action: DockerContainerActionSchema,
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: jsonResponse(DockerActionResultSchema, 'Docker container action result'),
+    400: errorResponse('Validation error'),
+    401: errorResponse('Unauthorized'),
+    403: errorResponse('Admin session required'),
+    404: errorResponse('Server not found'),
+  },
+});
+
+serversRouter.openapi(controlServerDockerContainerRoute, async (c) => {
+  const { id, containerId } = c.req.valid('param');
+  const { action } = c.req.valid('json');
+
+  if (!isValidContainerRef(containerId)) {
+    return fail(c, 'Invalid container ID or name', 400);
+  }
+
+  const row = db.select().from(servers).where(eq(servers.id, id)).get();
+  if (!row) {
+    return fail(c, 'Server not found', 404);
+  }
+
+  const result = await controlServerDockerContainer(
+    row,
+    containerId,
+    action,
+    getAdminUsername(c)
+  );
+  return ok(c, result);
+});
+
+// 9c. GET /servers/{id}/docker/containers/{containerId}/logs
+const getServerDockerLogsRoute = createRoute({
+  method: 'get',
+  path: '/servers/{id}/docker/containers/{containerId}/logs',
+  tags: ['SSH Servers'],
+  summary: 'Fetch recent timestamped logs from a remote Docker container via SSH',
+  middleware: [requireAdminOnly()] as const,
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      containerId: z.string().min(1),
+    }),
+    query: z.object({
+      tail: z.string().optional(),
+    }),
+  },
+  responses: {
+    200: jsonResponse(DockerLogsSchema, 'Docker container logs'),
+    400: errorResponse('Validation error'),
+    401: errorResponse('Unauthorized'),
+    403: errorResponse('Admin session required'),
+    404: errorResponse('Server not found'),
+    502: errorResponse('Failed to fetch Docker container logs'),
+  },
+});
+
+serversRouter.openapi(getServerDockerLogsRoute, async (c) => {
+  const { id, containerId } = c.req.valid('param');
+  const { tail } = c.req.valid('query');
+
+  if (!isValidContainerRef(containerId)) {
+    return fail(c, 'Invalid container ID or name', 400);
+  }
+
+  const row = db.select().from(servers).where(eq(servers.id, id)).get();
+  if (!row) {
+    return fail(c, 'Server not found', 404);
+  }
+
+  const parsedTail = tail ? Number.parseInt(tail, 10) : 200;
+  const safeTail = Number.isFinite(parsedTail) ? parsedTail : 200;
+
+  try {
+    const result = await getServerDockerLogs(row, containerId, safeTail);
+    return ok(c, result);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Failed to fetch Docker container logs';
+    return fail(c, message.slice(0, 300), 502);
+  }
 });
 
 // 10. GET /ssh-snippets

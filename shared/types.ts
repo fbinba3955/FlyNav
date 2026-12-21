@@ -229,10 +229,75 @@ export interface SshAuditLogDTO {
   serverId: string;
   serverName: string;
   username: string;
-  action: 'test' | 'exec' | 'batch_exec' | 'terminal_open' | 'terminal_close';
+  action:
+    | 'test'
+    | 'exec'
+    | 'batch_exec'
+    | 'terminal_open'
+    | 'terminal_close'
+    | 'docker_start'
+    | 'docker_stop'
+    | 'docker_restart';
   command: string;
   exitCode: number | null;
   createdAt: string;
+}
+
+export type DockerContainerState =
+  | 'running'
+  | 'exited'
+  | 'paused'
+  | 'restarting'
+  | 'created'
+  | 'dead'
+  | 'unknown';
+
+export type DockerContainerAction = 'start' | 'stop' | 'restart';
+
+export interface DockerContainerDTO {
+  id: string;
+  shortId: string;
+  name: string;
+  image: string;
+  state: DockerContainerState;
+  status: string;
+  ports: string;
+  createdAt: string;
+  composeProject: string;
+  cpuPercent: number | null;
+  memUsage: string;
+  memPercent: number | null;
+  netIO: string;
+  blockIO: string;
+  pids: number | null;
+}
+
+export interface ServerDockerListDTO {
+  available: boolean;
+  dockerCmd: string | null;
+  error?: string;
+  containers: DockerContainerDTO[];
+  running: number;
+  stopped: number;
+  total: number;
+  collectedAt: string;
+}
+
+export interface DockerActionResultDTO {
+  ok: boolean;
+  containerId: string;
+  action: DockerContainerAction;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  error?: string;
+}
+
+export interface DockerLogsDTO {
+  containerId: string;
+  tail: number;
+  logs: string;
+  collectedAt: string;
 }
 
 export interface SshExecResultDTO {

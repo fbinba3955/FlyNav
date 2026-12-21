@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   BookOpen,
+  Box,
   Command,
   Compass,
   Cpu,
@@ -63,7 +64,10 @@ export interface BentoDashboardProps {
   onOpenCommandPalette: () => void;
   onRefreshHealth: () => void;
   onOpenAdmin: () => void;
-  onOpenServers: (serverId?: string) => void;
+  onOpenServers: (
+    serverId?: string,
+    tab?: 'overview' | 'docker' | 'terminal',
+  ) => void;
   onOpenLink: (link: LinkDTO) => void;
 }
 
@@ -364,6 +368,38 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
     [servers],
   );
 
+  const clusterSummary = useMemo(() => {
+    let dockerRunning = 0;
+    let dockerTotal = 0;
+    let hasDocker = false;
+    const rtts: number[] = [];
+
+    for (const s of servers) {
+      const m = s.lastMetrics;
+      if (!m) continue;
+      if (s.lastStatus === 'online' && Number.isFinite(m.rttMs)) {
+        rtts.push(m.rttMs);
+      }
+      if (m.dockerTotal != null) {
+        hasDocker = true;
+        dockerTotal += m.dockerTotal;
+        dockerRunning += m.dockerRunning ?? 0;
+      }
+    }
+
+    const avgRttMs =
+      rtts.length > 0
+        ? Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length)
+        : null;
+
+    return {
+      dockerRunning,
+      dockerTotal,
+      hasDocker,
+      avgRttMs,
+    };
+  }, [servers]);
+
   const previewServers = useMemo(() => servers.slice(0, 4), [servers]);
 
   // Filtered main groups by selected category + real-time spotlight query
@@ -574,7 +610,7 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onOpenServers()}
+                  onClick={() => onOpenServers(undefined, 'overview')}
                   className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium text-slate-300 transition-all hover:bg-white/[0.06] hover:text-white"
                 >
                   <Terminal className="h-3.5 w-3.5 text-sky-300" />
@@ -880,161 +916,213 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
                 </button>
               </div>
 
-              {/* Cluster Nodes Compact List (when SSH servers exist) OR 4-tile Local Telemetry */}
+              {/* Cluster Nodes Overview Card (when SSH servers exist) OR 4-tile Local Telemetry */}
               {servers.length > 0 ? (
-                <div className="mt-4 flex flex-1 flex-col justify-between">
+                <div className="mt-3 flex flex-1 flex-col justify-between">
                   <div>
-                    <div className="mb-2 flex items-center justify-between px-0.5">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
-                        <Server className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>集群节点状态</span>
-                      </span>
-                      <span className="font-mono text-[10px] tabular-nums text-slate-400">
-                        {onlineServersCount}/{servers.length} 在线
+                    {/* Compact 1-Line Cluster Summary Strip */}
+                    <div className="mb-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                      <button
+                        type="button"
+                        onClick={() => onOpenServers(undefined, 'overview')}
+                        className="bento-inset inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-emerald-300 transition-colors hover:border-emerald-400/35"
+                        title="查看服务器集群概览"
+                      >
+                        <Server className="h-3 w-3 text-emerald-400" />
+                        <span>
+                          {onlineServersCount}/{servers.length} 在线
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onOpenServers(undefined, 'docker')}
+                        className="bento-inset inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-cyan-300 transition-colors hover:border-cyan-400/35"
+                        title="直达 Docker 容器管理"
+                      >
+                        <Box className="h-3 w-3 text-cyan-400" />
+                        <span>
+                          {clusterSummary.hasDocker
+                            ? `${clusterSummary.dockerRunning}/${clusterSummary.dockerTotal} 容器`
+                            : 'Docker —'}
+                        </span>
+                      </button>
+
+                      <span className="bento-inset inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-indigo-300">
+                        <Activity className="h-3 w-3 text-indigo-400" />
+                        <span>
+                          {clusterSummary.avgRttMs != null
+                            ? `${clusterSummary.avgRttMs}ms`
+                            : '—'}
+                        </span>
                       </span>
                     </div>
 
-                    <div className="space-y-1.5">
+                    {/* Compact 2x2 Bento Node Grid (keeps left & right Hero heights balanced) */}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {previewServers.map((srv) => {
                         const isOnline = srv.lastStatus === 'online';
                         const isOffline = srv.lastStatus === 'offline';
-                        const srvCpu =
-                          srv.lastMetrics != null
-                            ? Math.round(srv.lastMetrics.cpuPercent)
-                            : null;
-                        const srvMem =
-                          srv.lastMetrics != null
-                            ? Math.round(srv.lastMetrics.memPercent)
-                            : null;
+                        const m = srv.lastMetrics;
+                        const srvCpu = m != null ? Math.round(m.cpuPercent) : null;
+                        const srvMem = m != null ? Math.round(m.memPercent) : null;
+                        const srvDisk = m != null ? Math.round(m.diskPercent) : null;
                         const cpuTone = getGaugeTone(srvCpu ?? 0);
                         const memTone = getGaugeTone(srvMem ?? 0);
+                        const diskTone = getGaugeTone(srvDisk ?? 0);
+                        const hasNodeDocker = m?.dockerTotal != null;
 
                         return (
                           <div
                             key={srv.id}
-                            className="bento-inset flex items-center justify-between gap-2.5 rounded-2xl px-3 py-2 transition-colors hover:border-white/[0.14]"
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => onOpenServers(srv.id, 'overview')}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onOpenServers(srv.id, 'overview');
+                              }
+                            }}
+                            title={`查看「${srv.name}」服务器概览`}
+                            className="bento-inset group flex cursor-pointer flex-col justify-between gap-1.5 rounded-xl px-2.5 py-2 transition-all hover:border-indigo-400/35 hover:bg-white/[0.04]"
                           >
-                            {/* Node identity */}
-                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <span
-                                title={
-                                  isOnline
-                                    ? '在线'
-                                    : isOffline
-                                      ? srv.lastError || '离线'
-                                      : '待检测'
-                                }
-                                className={cn(
-                                  'h-2 w-2 shrink-0 rounded-full',
-                                  isOnline &&
-                                    'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]',
-                                  isOffline &&
-                                    'bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.7)]',
-                                  !isOnline && !isOffline && 'bg-slate-600',
-                                )}
-                              />
-                              <div className="min-w-0">
-                                <div className="truncate text-xs font-medium text-slate-100">
+                            {/* Top Row: Status + Name + Region + Quick Actions */}
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  title={
+                                    isOnline
+                                      ? '在线'
+                                      : isOffline
+                                        ? srv.lastError || '离线'
+                                        : '待检测'
+                                  }
+                                  className={cn(
+                                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                                    isOnline &&
+                                      'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)]',
+                                    isOffline &&
+                                      'bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.7)]',
+                                    !isOnline && !isOffline && 'bg-slate-600',
+                                  )}
+                                />
+                                <span className="truncate text-[11.5px] font-semibold text-slate-100 transition-colors group-hover:text-white">
                                   {srv.name}
-                                </div>
-                                <div className="truncate font-mono text-[10px] text-slate-500">
-                                  {srv.region ? `${srv.region} · ` : ''}
-                                  {srv.host}
-                                </div>
+                                </span>
+                                {srv.region && (
+                                  <span className="shrink-0 rounded border border-white/[0.08] bg-white/[0.04] px-1 py-0.2 text-[9px] font-medium text-slate-400">
+                                    {srv.region}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenServers(srv.id, 'docker');
+                                  }}
+                                  title={
+                                    hasNodeDocker
+                                      ? `管理 ${srv.name} Docker 容器 (${m.dockerRunning ?? 0}/${m.dockerTotal} 运行中)`
+                                      : `查看 ${srv.name} Docker 容器`
+                                  }
+                                  aria-label={`管理 ${srv.name} Docker 容器`}
+                                  className={cn(
+                                    'inline-flex h-5 items-center gap-0.5 rounded-md border px-1.5 font-mono text-[9.5px] font-medium tabular-nums transition-all',
+                                    hasNodeDocker
+                                      ? 'border-cyan-400/25 bg-cyan-500/10 text-cyan-300 hover:border-cyan-400/45 hover:bg-cyan-500/20'
+                                      : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:border-cyan-400/35 hover:text-cyan-200',
+                                  )}
+                                >
+                                  <Box className="h-2.5 w-2.5" />
+                                  {hasNodeDocker && (
+                                    <span>
+                                      {m.dockerRunning ?? 0}/{m.dockerTotal}
+                                    </span>
+                                  )}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenServers(srv.id, 'terminal');
+                                  }}
+                                  title={`直接打开 ${srv.name} Web SSH 终端`}
+                                  aria-label={`直接打开 ${srv.name} Web SSH 终端`}
+                                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-all hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200"
+                                >
+                                  <Terminal className="h-2.5 w-2.5" />
+                                </button>
                               </div>
                             </div>
 
-                            {/* Compact CPU / RAM Mini Bars */}
-                            <div className="hidden w-32 shrink-0 flex-col gap-1 sm:flex">
-                              {srvCpu != null && srvMem != null ? (
+                            {/* Bottom Row: Compact CPU / RAM / Disk Telemetry */}
+                            <div className="flex items-center justify-between gap-1 font-mono text-[10px] tabular-nums">
+                              {srvCpu != null && srvMem != null && srvDisk != null ? (
                                 <>
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="w-6 font-mono text-[9px] text-slate-500">
-                                      CPU
-                                    </span>
-                                    <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                                      <div
-                                        className={cn(
-                                          'h-full rounded-full bg-gradient-to-r',
-                                          cpuTone.bar,
-                                        )}
-                                        style={{
-                                          width: `${Math.max(4, Math.min(100, srvCpu))}%`,
-                                        }}
-                                      />
-                                    </div>
-                                    <span
-                                      className={cn(
-                                        'w-7 text-right font-mono text-[10px] tabular-nums',
-                                        cpuTone.text,
-                                      )}
-                                    >
+                                  <span className="text-slate-500">
+                                    CPU{' '}
+                                    <span className={cn('font-semibold', cpuTone.text)}>
                                       {srvCpu}%
                                     </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="w-6 font-mono text-[9px] text-slate-500">
-                                      RAM
-                                    </span>
-                                    <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                                      <div
-                                        className={cn(
-                                          'h-full rounded-full bg-gradient-to-r',
-                                          srvMem < 75
-                                            ? 'from-indigo-500 to-sky-400'
-                                            : memTone.bar,
-                                        )}
-                                        style={{
-                                          width: `${Math.max(4, Math.min(100, srvMem))}%`,
-                                        }}
-                                      />
-                                    </div>
+                                  </span>
+                                  <span className="text-slate-500">
+                                    RAM{' '}
                                     <span
                                       className={cn(
-                                        'w-7 text-right font-mono text-[10px] tabular-nums',
+                                        'font-semibold',
                                         srvMem < 75 ? 'text-indigo-300' : memTone.text,
                                       )}
                                     >
                                       {srvMem}%
                                     </span>
-                                  </div>
+                                  </span>
+                                  <span className="text-slate-500">
+                                    盘{' '}
+                                    <span
+                                      className={cn(
+                                        'font-semibold',
+                                        srvDisk < 75 ? 'text-sky-300' : diskTone.text,
+                                      )}
+                                    >
+                                      {srvDisk}%
+                                    </span>
+                                  </span>
                                 </>
                               ) : (
-                                <span className="text-right font-mono text-[10px] text-slate-500">
-                                  {isOffline ? '连接离线' : '等待采样'}
+                                <span className="truncate text-slate-500">
+                                  {isOffline ? '连接离线' : srv.host}
                                 </span>
                               )}
                             </div>
-
-                            {/* One-click SSH Terminal Button >_ */}
-                            <button
-                              type="button"
-                              onClick={() => onOpenServers(srv.id)}
-                              title={`打开 ${srv.name} SSH 终端`}
-                              aria-label={`打开 ${srv.name} SSH 终端`}
-                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-all hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200"
-                            >
-                              <Terminal className="h-3.5 w-3.5" />
-                            </button>
                           </div>
                         );
                       })}
                     </div>
                   </div>
 
-                  {/* Footer Strip: Open Full Server Console */}
-                  <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
+                  {/* Footer Strip: Open Full Server Overview */}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
                     <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
                       <Wifi className="h-3 w-3" />
                       <span>{effectiveMode === 'lan' ? '内网直连' : '外网访问'}</span>
+                      {servers.length > previewServers.length && (
+                        <span className="text-slate-500">
+                          · 共 {servers.length} 台
+                        </span>
+                      )}
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => onOpenServers()}
+                      onClick={() => onOpenServers(undefined, 'overview')}
                       className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300 transition-colors hover:text-emerald-200"
                     >
-                      <span>打开全部服务器中控</span>
+                      <span>进入服务器概览</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -1160,7 +1248,7 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => onOpenServers()}
+                      onClick={() => onOpenServers(undefined, 'overview')}
                       className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/[0.09] px-2.5 py-0.5 font-sans text-[11px] font-medium text-emerald-300 transition-all hover:border-emerald-400/45 hover:bg-emerald-500/18 hover:text-emerald-200"
                     >
                       <Plus className="h-3 w-3" />
@@ -1252,7 +1340,7 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
             </div>
 
             {/* Lower: Apple-style Squircle Quick Launch Dock */}
-            <div className="flex flex-1 flex-col justify-end">
+            <div className="flex flex-1 flex-col justify-center">
               <div className="mb-2 flex items-center justify-between px-0.5">
                 <span className="text-[11px] font-medium tracking-wide text-slate-400">
                   {dockGroups[0]?.name || '常用'} · Quick Dock
@@ -1326,6 +1414,24 @@ export const BentoDashboard: React.FC<BentoDashboardProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Matching Compact Footer Strip for Visual Symmetry */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
+              <div className="flex items-center gap-2">
+                <span>已收录 {totalLinksCount} 站点</span>
+                {serviceHealthSummary.monitored > 0 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-emerald-400/90">
+                      服务在线 {serviceHealthSummary.online}/{serviceHealthSummary.monitored}
+                    </span>
+                  </>
+                )}
+              </div>
+              <span className="text-[10.5px] text-slate-500">
+                按 ⌘K 极速检索或跳转任意服务
+              </span>
             </div>
           </div>
         </section>

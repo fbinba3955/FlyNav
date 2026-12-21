@@ -281,12 +281,81 @@ export const SshAuditLogSchema = z
       'batch_exec',
       'terminal_open',
       'terminal_close',
+      'docker_start',
+      'docker_stop',
+      'docker_restart',
     ]),
     command: z.string(),
     exitCode: z.number().nullable(),
     createdAt: z.string(),
   })
   .openapi('SshAuditLog');
+
+export const DockerContainerStateSchema = z.enum([
+  'running',
+  'exited',
+  'paused',
+  'restarting',
+  'created',
+  'dead',
+  'unknown',
+]);
+
+export const DockerContainerActionSchema = z.enum(['start', 'stop', 'restart']);
+
+export const DockerContainerSchema = z
+  .object({
+    id: z.string(),
+    shortId: z.string(),
+    name: z.string(),
+    image: z.string(),
+    state: DockerContainerStateSchema,
+    status: z.string(),
+    ports: z.string(),
+    createdAt: z.string(),
+    composeProject: z.string(),
+    cpuPercent: z.number().nullable(),
+    memUsage: z.string(),
+    memPercent: z.number().nullable(),
+    netIO: z.string(),
+    blockIO: z.string(),
+    pids: z.number().nullable(),
+  })
+  .openapi('DockerContainer');
+
+export const ServerDockerListSchema = z
+  .object({
+    available: z.boolean(),
+    dockerCmd: z.string().nullable(),
+    error: z.string().optional(),
+    containers: z.array(DockerContainerSchema),
+    running: z.number(),
+    stopped: z.number(),
+    total: z.number(),
+    collectedAt: z.string(),
+  })
+  .openapi('ServerDockerList');
+
+export const DockerActionResultSchema = z
+  .object({
+    ok: z.boolean(),
+    containerId: z.string(),
+    action: DockerContainerActionSchema,
+    stdout: z.string(),
+    stderr: z.string(),
+    durationMs: z.number(),
+    error: z.string().optional(),
+  })
+  .openapi('DockerActionResult');
+
+export const DockerLogsSchema = z
+  .object({
+    containerId: z.string(),
+    tail: z.number(),
+    logs: z.string(),
+    collectedAt: z.string(),
+  })
+  .openapi('DockerLogs');
 
 export const SshExecResultSchema = z
   .object({
